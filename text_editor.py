@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Sora Editor — マルチタブ・FTP対応のテキストエディタ"""
-__version__ = "1.1.29"
+__version__ = "1.1.30"
 
 import sys
 import os
@@ -22,7 +22,7 @@ from PyQt6.QtWidgets import (
     QAbstractItemView, QProgressDialog, QStyledItemDelegate, QStyle,
     QStyleOptionViewItem, QSizePolicy, QScrollArea, QTableView, QMenu,
 )
-from PyQt6.QtCore import Qt, QRegularExpression, pyqtSignal, QSize, QThread, QTimer, QFileSystemWatcher
+from PyQt6.QtCore import Qt, QRegularExpression, pyqtSignal, QSize, QThread, QTimer, QFileSystemWatcher, QSignalBlocker
 from PyQt6.QtGui import (
     QFont, QFontMetrics, QColor, QTextCharFormat, QSyntaxHighlighter,
     QKeySequence, QAction, QPainter, QTextFormat, QTextDocument, QPixmap,
@@ -1233,8 +1233,40 @@ class SyntaxHighlighter(QSyntaxHighlighter):
 # インライン検索バー（エディタ下部に埋め込み）
 # ---------------------------------------------------------------------------
 
+class _HistoryComboBox(QComboBox):
+    def __init__(self, history_key: str):
+        super().__init__()
+        self.history_key = history_key
+        self.setEditable(True)
+        self.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
+
+    def refresh_history(self):
+        items = SEARCH_HISTORY[self.history_key]
+        if items == [self.itemText(i) for i in range(self.count())]:
+            return
+
+        line = self.lineEdit()
+        text = line.text()
+        cursor = line.cursorPosition()
+        selection_start = line.selectionStart()
+        selection_end = line.selectionEnd()
+        with QSignalBlocker(self), QSignalBlocker(line):
+            self.clear()
+            self.addItems(items)
+            self.setCurrentIndex(self.findText(text))
+            self.setEditText(text)
+            if selection_start >= 0:
+                anchor = selection_end if cursor == selection_start else selection_start
+                line.setSelection(anchor, cursor - anchor)
+            else:
+                line.setCursorPosition(cursor)
+
+    def showPopup(self):
+        self.refresh_history()
+        super().showPopup()
+
+
 class InlineSearchBar(QWidget):
-    _MAX_HISTORY = 20
 
     def __init__(self, editor: 'CodeEditor', parent=None):
         super().__init__(parent)
@@ -1248,20 +1280,9 @@ class InlineSearchBar(QWidget):
         # 起こすのを防ぐ。リリースは次イベントループで行う (deferred)。
         self._busy_find = False
         self._build_ui()
-        self._load_persistent_history()
+        self.search_input.refresh_history()
+        self.replace_input.refresh_history()
         self.hide()
-
-    def _load_persistent_history(self):
-        """グローバル SEARCH_HISTORY からコンボに復元 (新しい順)"""
-        for item in SEARCH_HISTORY.get('search', []):
-            if self.search_input.findText(item) < 0:
-                self.search_input.addItem(item)
-        for item in SEARCH_HISTORY.get('replace', []):
-            if self.replace_input.findText(item) < 0:
-                self.replace_input.addItem(item)
-        # 復元したばかりの履歴で検索欄を埋めないよう、現在テキストをクリア
-        self.search_input.setCurrentText('')
-        self.replace_input.setCurrentText('')
 
     # ------------------------------------------------------------------ UI
 
@@ -1272,9 +1293,7 @@ class InlineSearchBar(QWidget):
 
         # --- 検索行 (🔍 [input] [📜] [▲] [▼] [matches]  [Aa] [.*]  ✕) ---
         layout.addWidget(QLabel("🔍"))
-        self.search_input = QComboBox()
-        self.search_input.setEditable(True)
-        self.search_input.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
+        self.search_input = _HistoryComboBox('search')
         self.search_input.lineEdit().setPlaceholderText(
             "検索パターン (Enter: 次 / Shift+Enter: 前)"
         )
@@ -1312,9 +1331,7 @@ class InlineSearchBar(QWidget):
         layout.addWidget(QLabel("↦"))   # 「マップ to」 を意味する記号 — 置換セクションの目印
         self._replace_arrow_label = layout.itemAt(layout.count() - 1).widget()
 
-        self.replace_input = QComboBox()
-        self.replace_input.setEditable(True)
-        self.replace_input.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
+        self.replace_input = _HistoryComboBox('replace')
         self.replace_input.lineEdit().setPlaceholderText("置換後のテキスト")
         self.replace_input.setMinimumWidth(160)
         self.replace_input.setSizeAdjustPolicy(
@@ -1376,12 +1393,19 @@ class InlineSearchBar(QWidget):
         self._debounce_timer.setSingleShot(True)
         self._debounce_timer.timeout.connect(self._update_highlights)
 
+        # 入力が落ち着くか検索欄から離れた時点で、入力中の語を履歴に登録する。
+        self._pending_search_text = ''
+        self._history_timer = QTimer(self)
+        self._history_timer.setSingleShot(True)
+        self._history_timer.setInterval(700)
+        self._history_timer.timeout.connect(self._commit_search_history)
+
         # シグナル
         self.search_input.lineEdit().textChanged.connect(self._on_input_changed)
+        self.search_input.lineEdit().textEdited.connect(self._schedule_search_history)
+        self.search_input.lineEdit().editingFinished.connect(self._commit_search_history)
         self.search_input.lineEdit().returnPressed.connect(self._on_return)
-        self.search_input.currentIndexChanged.connect(
-            lambda _: self._update_highlights()   # 履歴選択は即時
-        )
+        self.search_input.textActivated.connect(self._select_search_history)
         self.case_check.toggled.connect(self._update_highlights)
         self.regex_check.toggled.connect(self._update_highlights)
         self.next_btn.clicked.connect(self.find_next)
@@ -1487,24 +1511,29 @@ class InlineSearchBar(QWidget):
 
     # ---------------------------------------------------------------- 履歴
 
-    def _push_history(self, combo: QComboBox, text: str):
+    def _schedule_search_history(self, text: str):
+        self._pending_search_text = text
+        self._history_timer.start()
+
+    def _commit_search_history(self):
+        self._history_timer.stop()
+        text = self._pending_search_text
+        self._pending_search_text = ''
+        self._push_history(self.search_input, text)
+
+    def _select_search_history(self, text: str):
+        self._commit_search_history()
+        self._push_history(self.search_input, text)
+        self._update_highlights()
+
+    def _push_history(self, combo: _HistoryComboBox, text: str):
         if not text:
             return
-        # ▲▼ 連打時の最適化: 既に履歴トップなら何もしない (disk write 抑止、
-        # currentIndexChanged → _update_highlights のチェーンも回避)
-        if combo.count() > 0 and combo.itemText(0) == text:
+        key = combo.history_key
+        items = SEARCH_HISTORY[key]
+        if items and items[0] == text:
             return
-        idx = combo.findText(text)
-        if idx >= 0:
-            combo.removeItem(idx)
-        combo.insertItem(0, text)
-        combo.setCurrentIndex(0)
-        while combo.count() > self._MAX_HISTORY:
-            combo.removeItem(combo.count() - 1)
-        # グローバル履歴に反映してファイルに永続化
-        key = 'search' if combo is self.search_input else 'replace'
-        items = [combo.itemText(i) for i in range(combo.count())]
-        SEARCH_HISTORY[key] = items[:_HISTORY_MAX]
+        SEARCH_HISTORY[key] = ([text] + [item for item in items if item != text])[:_HISTORY_MAX]
         _save_search_history()
 
     # --------------------------------------------------------------- 公開
@@ -1513,6 +1542,9 @@ class InlineSearchBar(QWidget):
         """初期テキスト指定可。指定があれば検索欄に挿入してハイライト即実行。
         show_replace: True で置換欄も表示 (Ctrl+H), False で検索のみ (Ctrl+F)。
         """
+        self.search_input.refresh_history()
+        if show_replace:
+            self.replace_input.refresh_history()
         self.show()
         self.set_replace_visible(show_replace)
         if initial_text:
@@ -1527,6 +1559,7 @@ class InlineSearchBar(QWidget):
             w.setVisible(visible)
 
     def close_bar(self):
+        self._commit_search_history()
         self._editor.set_search_highlights([])
         self.hide()
         self._editor.setFocus()
@@ -1652,6 +1685,7 @@ class InlineSearchBar(QWidget):
         # ▲▼ ボタン/Enter どちらでの検索実行でも履歴に残す。_push_history は
         # 既に履歴トップと同じ文字列なら即 return するので、連打してもディスク
         # I/O は初回の 1 回だけで済む。
+        self._commit_search_history()
         self._push_history(self.search_input, text)
         # 大ファイルで「マッチなし」をキャッシュ済みなら、再 find せず即通知
         # (前回 2 回の全文 find で確認済み = 改めて scan する意味がない)
@@ -1840,9 +1874,6 @@ class InlineSearchBar(QWidget):
             return
         self._busy_find = True
         try:
-            # _push_history はボタンクリック毎に呼ぶ必要ない (履歴トップ
-            # に同じテキストなら no-op だが、disk I/O などのオーバーヘッド
-            # 抑制のため Enter 確定時にのみ push する設計に整理)。
             self._do_find(backward=False)
         finally:
             # 次イベントループでフラグ解除 — その間に積まれた連打クリックは
@@ -2524,6 +2555,7 @@ class FTPPanel(QWidget):
         super().__init__(parent)
         self.ftp = None
         self.current_path = '/'
+        self._download_in_progress = False
         # 接続中の保存済みプロファイル名 (空文字 = 一時接続/--新規--)
         self._active_profile_name: str = ''
         # 再接続用に最後の接続情報を保持
@@ -2632,6 +2664,8 @@ class FTPPanel(QWidget):
     # --- FTP operations ---
 
     def _connect(self):
+        if self._download_in_progress:
+            return
         dlg = FTPConnectDialog(self)
         if dlg.exec() != QDialog.DialogCode.Accepted:
             return
@@ -2676,6 +2710,8 @@ class FTPPanel(QWidget):
             QMessageBox.critical(self, "接続エラー", str(e))
 
     def _disconnect(self):
+        if self._download_in_progress:
+            return
         # 切断前に最新ディレクトリを永続化しておく
         self._persist_last_dir()
         self._keepalive_timer.stop()
@@ -2697,14 +2733,8 @@ class FTPPanel(QWidget):
 
     def _send_keepalive(self):
         """定期的に NOOP を送ってアイドル切断を防ぐ。失敗時は自動再接続を試みる。"""
-        if self.ftp is None:
-            return
-        try:
-            # NOOP は何もしないコマンド (タイマーをリセットする副作用のみ)
-            self.ftp.voidcmd('NOOP')
-        except Exception:
-            # 接続が死んでいた → 自動再接続を試みる
-            self._reconnect_silent()
+        if not self._download_in_progress:
+            self._ensure_alive()
 
     def _reconnect_silent(self) -> bool:
         """保存済み接続情報で静かに再接続。成功 = True / 失敗 = False。"""
@@ -2742,6 +2772,8 @@ class FTPPanel(QWidget):
         """通信前に接続の生存確認。死んでいたら自動再接続。"""
         if self.ftp is None:
             return False
+        if self.ftp.sock is None:
+            return self._reconnect_silent()
         try:
             self.ftp.voidcmd('NOOP')
             return True
@@ -2766,7 +2798,7 @@ class FTPPanel(QWidget):
             pass
 
     def _list(self, path):
-        if not self.ftp:
+        if self._download_in_progress or not self.ftp:
             return
         # 通信前に接続生存を確認、死んでいたら自動再接続
         if not self._ensure_alive():
@@ -2898,6 +2930,8 @@ class FTPPanel(QWidget):
             self.open_btn.setText("開く / ダウンロード")
 
     def _open_selected(self):
+        if self._download_in_progress:
+            return
         items = self.file_list.selectedItems()
         files = [it.data(Qt.ItemDataRole.UserRole)[1]
                  for it in items
@@ -2947,7 +2981,7 @@ class FTPPanel(QWidget):
     def _download(self, name):
         """name はカレントディレクトリ内の相対名、または絶対パス
         (「FTP更新確認」からの再取得時) のどちらでも良い。"""
-        if not self.ftp:
+        if self._download_in_progress or not self.ftp:
             return
         # 通信前に接続生存を確認、死んでいたら自動再接続
         if not self._ensure_alive():
@@ -3070,40 +3104,46 @@ class FTPPanel(QWidget):
         # スレッドにディスパッチされる。worker.isRunning() で待つだけだと
         # スレッド終了直後にシグナル到達前のタイミングで抜けてしまうため、
         # 「シグナルが届くまで」を完了条件にする (done フラグ方式)。
-        result = {'ok': False, 'err': '', 'path': '', 'done': False}
+        result = {'ok': False, 'err': '', 'done': False}
 
-        def _on_ok(path: str):
+        def _on_ok(_path: str):
             result['ok'] = True
-            result['path'] = path
             result['done'] = True
-            progress.setValue(max(size, 1))
-            progress.close()
 
         def _on_err(err: str):
             result['err'] = err
             result['done'] = True
-            progress.close()
 
         worker.finished_ok.connect(_on_ok)
         worker.finished_err.connect(_on_err)
         progress.canceled.connect(worker.cancel)
 
-        # DL 中の fileChanged を抑止するため MainWindow に local_path を通達
-        self.download_starting.emit(local_path)
-        worker.start()
-        # done フラグが立つまで Qt イベントループを回す
-        # (進捗ダイアログはモーダルなのでユーザーは他の FTP 操作を打てない)
-        while not result['done']:
-            QApplication.processEvents()
-            # CPU 100%を避けるため、進行中は短時間待機
-            if worker.isRunning():
+        # RETR の完了応答を受け取るまで、他の操作は制御接続を使わない。
+        # キャンセルで進捗ダイアログが消えても、ワーカー終了までは同じ。
+        self._download_in_progress = True
+        self._keepalive_timer.stop()
+        try:
+            # DL 中の fileChanged を抑止するため MainWindow に local_path を通達
+            self.download_starting.emit(local_path)
+            progress.show()
+            worker.start()
+            while not result['done']:
+                QApplication.processEvents()
                 worker.wait(30)
-            else:
-                # スレッドは終わってるが queued signal がまだ届いていない
-                # 数回 processEvents() を回せば届く
-                worker.wait(5)
-        # 最後にスレッドが完全に終了するのを待つ (リソースリーク防止)
-        worker.wait()
+        finally:
+            worker.wait()
+            if not result['ok']:
+                # 中断した RETR の応答が残り得るので、次の通信で再接続する。
+                try:
+                    self.ftp.close()
+                except OSError:
+                    pass
+            progress.canceled.disconnect(worker.cancel)
+            progress.close()
+            progress.deleteLater()
+            worker.deleteLater()
+            self._download_in_progress = False
+            self._keepalive_timer.start()
 
         if result['ok']:
             # name は基本カレントディレクトリ内の相対名だが、FTP更新確認からの
@@ -5883,6 +5923,9 @@ class MainWindow(QMainWindow):
     def _check_ftp_update(self):
         """ツールバー「🔄 FTP更新確認」: 現在のタブが FTP 由来なら MDTM で
         サーバー側の更新日時を再取得し、ローカル取得時点と異なれば再取得を確認する。"""
+        panel = self.ftp_panel
+        if panel._download_in_progress:
+            return
         tab = self.current_tab()
         if not isinstance(tab, EditorTab) or not getattr(tab, 'is_ftp', False):
             QMessageBox.information(
@@ -5898,7 +5941,6 @@ class MainWindow(QMainWindow):
                 "(サーバーが MDTM コマンドに対応していない可能性があります)",
             )
             return
-        panel = self.ftp_panel
         if panel.ftp is None:
             QMessageBox.warning(self, "FTP更新確認", "FTP に接続されていません。先に接続してください。")
             return
@@ -7152,6 +7194,9 @@ class MainWindow(QMainWindow):
             self.pos_label.setText(f"行: {c.blockNumber()+1}  列: {c.columnNumber()+1}")
 
     def closeEvent(self, event):
+        if self.ftp_panel._download_in_progress:
+            event.ignore()
+            return
         # 終了前に全タブのブックマークを念のため永続化
         try:
             self._persist_all_bookmarks()
