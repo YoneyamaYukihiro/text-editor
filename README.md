@@ -7,7 +7,7 @@
 | **Multi-Server Log Viewer** ([ssh_log_viewer.py](ssh_log_viewer.py)) | 複数サーバーへ SSH/Telnet 同時接続、グリッドでログをリアルタイム表示 |
 | **Sora Editor** ([text_editor.py](text_editor.py)) | 過去ログの編集・整形、Grep、SQL抽出/整形/実行、各種シンタックスハイライト |
 
-- バージョン: **1.1.30**
+- バージョン: **1.1.31**
 - 対応OS: Windows 10/11 (Linux/macOS も Python経由で動作)
 - ライセンス: 内部利用
 
@@ -82,28 +82,19 @@ python text_editor.py --profile NAME file.log   # DB実行ダイアログで初�
 ### EXE版
 [dist/](dist) フォルダ内をフォルダごと配布。受け取った人は **Python不要** でダブルクリック起動。
 
-| ファイル | サイズ |
+| `dist` 内のファイル | 内容 |
 |---|---|
-| [dist/Multi-Server Log Viewer.exe](dist/Multi-Server%20Log%20Viewer.exe) | 約 42 MB |
-| [dist/Sora Editor.exe](dist/Sora%20Editor.exe) | 約 36 MB |
-| [dist/README.md](dist/README.md) | 取扱説明 |
+| `Multi-Server Log Viewer/Multi-Server Log Viewer.exe` | ログビューアー |
+| `Sora Editor/Sora Editor.exe` | テキストエディタ |
+| `README.md` | 取扱説明 |
 
-> ⚠️ **両 EXE を同じフォルダに置く**こと。Multi-Server Log Viewer の「テキストエディタで開く」機能が隣の `Sora Editor.exe` を起動するため。
+別PCでは `dist` をフォルダごと新しい場所にコピーし、各アプリのフォルダ内から EXE を起動してください。各 EXE と同じ階層にある `_internal` が起動に必要です。「テキストエディタで開く」を使う場合は、両アプリのフォルダを同じ `dist` に置いてください。
 
 ### EXE 再ビルド
-```bash
-python app_icons.py        # アイコン (ICO/PNG) 生成
-
-python -m PyInstaller --noconfirm --noconsole --onefile \
-  --name "Multi-Server Log Viewer" \
-  --icon=assets/ssh_log_viewer.ico \
-  --add-data "app_icons.py;." \
-  ssh_log_viewer.py
-
-python -m PyInstaller --noconfirm --noconsole --onefile \
-  --name "Sora Editor" \
-  --icon=assets/text_editor.ico \
-  text_editor.py
+```powershell
+python -m PyInstaller --noconfirm --clean 'Multi-Server Log Viewer.spec'
+python -m PyInstaller --noconfirm --clean 'Sora Editor.spec'
+Copy-Item -LiteralPath README.md -Destination dist/README.md -Force
 ```
 
 ---
@@ -679,6 +670,7 @@ v1.1.1 から **設定ダイアログ内に集約**: めったに使わない機
 
 | バージョン | 主な変更 |
 |---|---|
+| **1.1.31** | **Windows配布版の起動エラー対策**。両アプリの配布版で、Paramikoの依存ライブラリが同梱の純Python版YAMLパーサーを使うようにしました。不完全な `yaml` モジュールを読み込んで起動に失敗する経路を防ぎます。 |
 | **1.1.30** | **FTP連続ダウンロードの安定化と検索履歴の改善 (Sora Editor)**。FTP転送中はキープアライブを一時停止し、キャンセルや転送エラーの後は次のFTP通信で再接続。検索語はEnterを押さなくても履歴に登録され、開いている別タブからも最新の履歴を選択できる。 |
 | **1.1.29** | **企業PC/FIPS環境での起動修正**: Paramiko 5.1.0のimport時にFIPS/OpenSSL設定によって例外が発生し、Multi-Server Log Viewerが起動できない場合があるため、Paramikoを5.0.1系に固定。通常のSSH/SFTP機能は維持。 |
 | **1.1.28** | **Sora設定インポートの反映修正**: 設定ダイアログを開いたままJSONをインポートした場合、ダイアログ内の古い値でインポート結果を上書きしてしまう問題を修正。インポート後に設定ダイアログの入力欄も同期するようにし、テーマ・フォント・FTP時刻設定・ソース検索パスを正しく保持。 |

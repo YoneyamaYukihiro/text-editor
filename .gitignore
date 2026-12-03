@@ -31,3 +31,5 @@ Thumbs.db
 
 # PyInstaller の生成 spec (絶対パスが入るため)
 *.spec
+!Sora Editor.spec
+!Multi-Server Log Viewer.spec
